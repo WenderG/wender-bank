@@ -1,143 +1,21 @@
-import React, { useEffect, useMemo, useState } from "react";
-import {
-  Alert,
-  Platform,
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  StatusBar,
-  StyleSheet,
-  Text,
-  TextInput,
-  useColorScheme,
-  View,
-} from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Alert, AppState, Share, View } from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 import { SQLiteProvider, useSQLiteContext } from "expo-sqlite";
 
-type Entry = {
-  id: number;
-  title: string;
-  amount: number;
-  tag: string;
-  month_key: string;
-  created_at: string;
-};
-
-type Expense = {
-  id: number;
-  title: string;
-  amount: number;
-  tag: string;
-  installments: number;
-  start_month: string;
-  created_at: string;
-};
-
-type WalletAdj = {
-  id: number;
-  title: string;
-  amount: number;
-  kind: "add" | "remove";
-  month_key: string;
-  created_at: string;
-};
-
-type Tab = "home" | "invoice" | "add" | "analysis";
-
-const money = (n: number) =>
-  n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-
-const parseMoney = (s: string) => {
-  const n = Number(
-    String(s).replace(/\./g, "").replace(",", ".").replace(/[^\d.-]/g, "")
-  );
-  return Number.isFinite(n) ? n : NaN;
-};
-
-const monthKey = (d = new Date()) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-
-const monthLabel = (key: string) => {
-  const [y, m] = key.split("-").map(Number);
-  const names = [
-    "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
-    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
-  ];
-  return `${names[(m || 1) - 1]} ${y}`;
-};
-
-const addMonths = (key: string, n: number) => {
-  const [y, m] = key.split("-").map(Number);
-  const d = new Date(y, m - 1 + n, 1);
-  return monthKey(d);
-};
-
-const monthsBetween = (start: string, end: string) => {
-  const [y1, m1] = start.split("-").map(Number);
-  const [y2, m2] = end.split("-").map(Number);
-  return (y2 - y1) * 12 + (m2 - m1);
-};
-
-async function initialize(db: any) {
-  await db.execAsync(`
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS entries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      amount REAL NOT NULL,
-      tag TEXT NOT NULL DEFAULT 'Geral',
-      month_key TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      amount REAL NOT NULL,
-      tag TEXT NOT NULL DEFAULT 'Geral',
-      installments INTEGER NOT NULL DEFAULT 1,
-      start_month TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS wallet (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      amount REAL NOT NULL,
-      kind TEXT NOT NULL,
-      month_key TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-  `);
-
-  const cutoff = addMonths(monthKey(), -6);
-  await db.runAsync("DELETE FROM entries WHERE month_key < ?", cutoff);
-  await db.runAsync("DELETE FROM wallet WHERE month_key < ?", cutoff);
-  const allExp = await db.getAllAsync<Expense>("SELECT * FROM expenses");
-  for (const e of allExp) {
-    const last = addMonths(e.start_month, Math.max(0, (e.installments || 1) - 1));
-    if (last < cutoff) {
-      await db.runAsync("DELETE FROM expenses WHERE id = ?", e.id);
-    }
-  }
-}
-
-function useTheme() {
-  const scheme = useColorScheme();
-  const dark = scheme === "dark";
-  return {
-    dark,
-    bg: dark ? "#0B1220" : "#F3F6FA",
-    card: dark ? "#152033" : "#FFFFFF",
-    text: dark ? "#E8EEF7" : "#1C2C3E",
-    muted: dark ? "#8B9BB0" : "#758397",
-    border: dark ? "#243247" : "#E7ECF2",
-    header: "#101C2C",
-    accent: "#16A875",
-    danger: "#E16F6F",
-    warn: "#D29A42",
-    inputBg: dark ? "#0F1A2B" : "#F5F7FA",
-    tabBg: dark ? "#0E1726" : "#FFFFFF",
-  };
-}
+import { exportBackup, parseBackup, restoreBackup, summarizeBackup } from "./src/backup";
+import { applyRecurring, closePendingMonths, expenseSlice, getSetting, initialize, purgeOldData, setSetting } from "./src/db";
+import { addMonths, money, monthKey, monthsBetween, parseMoney, shortMonth, shortMonthYear } from "./src/format";
+import { LockScreen } from "./src/LockScreen";
+import { buildProjection } from "./src/projection";
+import { authenticate, lockAvailable } from "./src/security";
+import { Shell } from "./src/Shell";
+import { useTheme } from "./src/theme";
+import type { Budget, ClosedInvoice, Entry, Expense, FormKind, InvoiceDoc, MonthPoint, Recurring, Tab, WalletAdj } from "./src/types";
+import { AddScreen } from "./src/screens/AddScreen";
+import { AnalysisScreen } from "./src/screens/AnalysisScreen";
+import { HomeScreen, type QuickAction } from "./src/screens/HomeScreen";
+import { InvoiceScreen, type DeleteTarget } from "./src/screens/InvoiceScreen";
 
 function AppContent() {
   const db = useSQLiteContext();
@@ -148,18 +26,103 @@ function AppContent() {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [wallet, setWallet] = useState<WalletAdj[]>([]);
+  const [closedInvoices, setClosedInvoices] = useState<ClosedInvoice[]>([]);
+  const [viewDoc, setViewDoc] = useState<InvoiceDoc | null>(null);
 
   const [fTitle, setFTitle] = useState("");
   const [fAmount, setFAmount] = useState("");
   const [fTag, setFTag] = useState("Geral");
   const [fParcels, setFParcels] = useState("1");
-  const [fKind, setFKind] = useState<"entry" | "expense" | "wallet_add" | "wallet_remove">("entry");
+  const [fKind, setFKind] = useState<FormKind>("entry");
+  const [editing, setEditing] = useState<DeleteTarget | null>(null);
+  const [hidden, setHidden] = useState(false);
+  const [budgets, setBudgets] = useState<Budget[]>([]);
+  const [recurring, setRecurring] = useState<Recurring[]>([]);
+  const [fRepeat, setFRepeat] = useState(false);
+  const [fRepeatDay, setFRepeatDay] = useState(String(Math.min(28, new Date().getDate())));
+  const [lockEnabled, setLockEnabled] = useState(false);
+  const [lockState, setLockState] = useState<"loading" | "locked" | "open">("loading");
+  const lockEnabledRef = useRef(false);
+  const backgroundedAt = useRef<number | null>(null);
 
   async function refresh() {
+    // Garante fechamento ao abrir o app (ex.: dia 01 de um novo mês)
+    await applyRecurring(db); // antes do fechamento: meses que fecham já saem completos
+    await closePendingMonths(db);
+    await purgeOldData(db);
     setEntries(await db.getAllAsync<Entry>("SELECT * FROM entries ORDER BY id DESC"));
     setExpenses(await db.getAllAsync<Expense>("SELECT * FROM expenses ORDER BY id DESC"));
     setWallet(await db.getAllAsync<WalletAdj>("SELECT * FROM wallet ORDER BY id DESC"));
+    setClosedInvoices(
+      await db.getAllAsync<ClosedInvoice>("SELECT * FROM closed_invoices ORDER BY month_key DESC")
+    );
+    setBudgets(await db.getAllAsync<Budget>("SELECT * FROM budgets ORDER BY id ASC"));
+    setRecurring(await db.getAllAsync<Recurring>("SELECT * FROM recurring ORDER BY id DESC"));
   }
+
+  // ---- Bloqueio (biometria / senha do aparelho) ----
+  async function unlock() {
+    if (await authenticate("Desbloquear WenLux Financial")) {
+      backgroundedAt.current = null;
+      setLockState("open");
+    }
+  }
+
+  async function toggleLock() {
+    if (lockEnabled) {
+      if (!(await authenticate("Confirme para desativar o bloqueio"))) return;
+      await setSetting(db, "app_lock", "0");
+      lockEnabledRef.current = false;
+      setLockEnabled(false);
+      return;
+    }
+    if (!(await lockAvailable())) {
+      Alert.alert("Bloqueio indisponível", "Configure uma biometria ou uma senha/PIN de tela nas configurações do Android e tente de novo.");
+      return;
+    }
+    // Só ativa depois de provar que a autenticação funciona (evita se trancar para fora).
+    if (!(await authenticate("Confirme para ativar o bloqueio"))) return;
+    await setSetting(db, "app_lock", "1");
+    lockEnabledRef.current = true;
+    setLockEnabled(true);
+  }
+
+  useEffect(() => {
+    (async () => {
+      const on = (await getSetting(db, "app_lock")) === "1";
+      if (!on) {
+        setLockState("open");
+        return;
+      }
+      if (!(await lockAvailable())) {
+        // Sem biometria/senha no aparelho não há como autenticar: libera e desativa para não trancar o usuário.
+        await setSetting(db, "app_lock", "0");
+        setLockState("open");
+        Alert.alert("Bloqueio desativado", "O aparelho não tem mais biometria ou senha de tela configurada.");
+        return;
+      }
+      lockEnabledRef.current = true;
+      setLockEnabled(true);
+      setLockState("locked");
+      unlock();
+    })();
+  }, []);
+
+  // Volta a bloquear se o app ficou mais de 30 s em segundo plano.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "background") {
+        backgroundedAt.current = Date.now();
+      } else if (state === "active" && lockEnabledRef.current && backgroundedAt.current !== null) {
+        if (Date.now() - backgroundedAt.current > 30_000) {
+          setLockState("locked");
+          unlock();
+        }
+        backgroundedAt.current = null;
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     refresh();
@@ -172,16 +135,14 @@ function AppContent() {
     );
   }, [wallet, entries]);
 
-  function expenseInMonth(exp: Expense, mk: string) {
-    const parcels = Math.max(1, exp.installments || 1);
-    const idx = monthsBetween(exp.start_month, mk);
-    if (idx < 0 || idx >= parcels) return 0;
-    return exp.amount / parcels;
-  }
-
+  // Mesma regra das faturas fechadas: parcelas do mês + saídas da carteira.
   const despesasMes = useMemo(
-    () => expenses.reduce((s, e) => s + expenseInMonth(e, currentMonth), 0),
-    [expenses, currentMonth]
+    () =>
+      expenses.reduce((s, e) => s + expenseSlice(e, currentMonth), 0) +
+      wallet
+        .filter((w) => w.month_key === currentMonth && w.kind === "remove")
+        .reduce((s, w) => s + w.amount, 0),
+    [expenses, wallet, currentMonth]
   );
 
   const despesasAbertas = useMemo(() => {
@@ -208,6 +169,16 @@ function AppContent() {
     [entries, wallet, currentMonth]
   );
 
+  const monthExpenses = useMemo(
+    () =>
+      expenses
+        .map((expense) => ({ expense, value: expenseSlice(expense, currentMonth) }))
+        .filter((x) => x.value > 0),
+    [expenses, currentMonth]
+  );
+
+  const projection = useMemo(() => buildProjection(expenses, currentMonth), [expenses, currentMonth]);
+
   const tagMap = useMemo(() => {
     const map: Record<string, { in: number; out: number }> = {};
     for (const e of entries.filter((x) => x.month_key === currentMonth)) {
@@ -215,17 +186,261 @@ function AppContent() {
       map[e.tag].in += e.amount;
     }
     for (const e of expenses) {
-      const v = expenseInMonth(e, currentMonth);
+      const v = expenseSlice(e, currentMonth);
       if (v <= 0) continue;
       if (!map[e.tag]) map[e.tag] = { in: 0, out: 0 };
       map[e.tag].out += v;
     }
-    return Object.entries(map).sort(
-      (a, b) => b[1].out + b[1].in - (a[1].out + a[1].in)
-    );
-  }, [entries, expenses, currentMonth]);
+    // Carteira entra como categoria própria, igual às faturas fechadas.
+    for (const w of wallet.filter((x) => x.month_key === currentMonth)) {
+      const tag = w.kind === "add" ? "Carteira +" : "Carteira −";
+      if (!map[tag]) map[tag] = { in: 0, out: 0 };
+      if (w.kind === "add") map[tag].in += w.amount;
+      else map[tag].out += w.amount;
+    }
+    return Object.entries(map).sort((a, b) => b[1].out + b[1].in - (a[1].out + a[1].in));
+  }, [entries, expenses, wallet, currentMonth]);
 
-  const maxTag = Math.max(1, ...tagMap.map(([, v]) => Math.max(v.in, v.out)));
+  /**
+   * Histórico para os gráficos: faturas fechadas + mês atual (ao vivo).
+   * Começa no primeiro mês com dados (máx. 6 meses) e preenche meses sem
+   * movimento com zero, para o eixo do tempo não ter "buracos".
+   */
+  const history = useMemo<MonthPoint[]>(() => {
+    const byMonth = new Map<string, { entradas: number; despesas: number }>();
+    for (const ci of closedInvoices) {
+      try {
+        const d = JSON.parse(ci.payload) as InvoiceDoc;
+        byMonth.set(ci.month_key, { entradas: d.entradas || 0, despesas: d.despesas || 0 });
+      } catch {
+        // fatura com payload inválido: ignora
+      }
+    }
+    byMonth.set(currentMonth, { entradas: entradasMes, despesas: despesasMes });
+    const first = [...byMonth.keys()].sort()[0];
+    const start = monthsBetween(first, currentMonth) > 5 ? addMonths(currentMonth, -5) : first;
+    const out: MonthPoint[] = [];
+    for (let i = 0; i <= monthsBetween(start, currentMonth); i++) {
+      const key = addMonths(start, i);
+      const v = byMonth.get(key) ?? { entradas: 0, despesas: 0 };
+      out.push({ key, label: shortMonth(key), ...v });
+    }
+    return out;
+  }, [closedInvoices, currentMonth, entradasMes, despesasMes]);
+
+  // Tags: sugestões por tipo e forma "canônica" (evita "moradia" x "Moradia").
+  const tagCounts = useMemo(() => {
+    const map = new Map<string, Map<string, number>>(); // minúscula -> (grafia -> usos)
+    for (const tag of [...entries.map((e) => e.tag), ...expenses.map((e) => e.tag)]) {
+      const k = tag.trim().toLowerCase();
+      if (!map.has(k)) map.set(k, new Map());
+      const forms = map.get(k)!;
+      forms.set(tag, (forms.get(tag) || 0) + 1);
+    }
+    return map;
+  }, [entries, expenses]);
+
+  const canonicalTag = (input: string) => {
+    const tag = input.trim() || "Geral";
+    const forms = tagCounts.get(tag.toLowerCase());
+    if (!forms) return tag;
+    return [...forms.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  };
+
+  const tagSuggestions = useMemo(() => {
+    const source = (fKind === "expense" ? expenses : entries).map((e) => e.tag);
+    const count = new Map<string, number>();
+    for (const tag of source) count.set(tag, (count.get(tag) || 0) + 1);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const [tag] of [...count.entries()].sort((a, b) => b[1] - a[1])) {
+      const k = tag.trim().toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(canonicalTag(tag));
+    }
+    return out.slice(0, 8);
+  }, [entries, expenses, fKind, tagCounts]);
+
+  // Comparativo com o mês anterior (só quando há fatura fechada para comparar).
+  const prevKey = addMonths(currentMonth, -1);
+  const prevMonth = history.find((h) => h.key === prevKey);
+  const pctChange = (now: number, before?: number) =>
+    before && before > 0 ? ((now - before) / before) * 100 : null;
+  const deltaEntradas = pctChange(entradasMes, prevMonth?.entradas);
+  const deltaDespesas = pctChange(despesasMes, prevMonth?.despesas);
+
+  const nextInvoice = projection.months[0]
+    ? { key: projection.months[0].key, total: projection.months[0].total }
+    : null;
+
+  const spentByTag = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [tag, v] of tagMap) {
+      const k = tag.trim().toLowerCase();
+      out[k] = (out[k] || 0) + v.out;
+    }
+    return out;
+  }, [tagMap]);
+
+  const expenseTagOptions = useMemo(() => {
+    const count = new Map<string, number>();
+    for (const e of expenses) count.set(e.tag, (count.get(e.tag) || 0) + 1);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const [tag] of [...count.entries()].sort((a, b) => b[1] - a[1])) {
+      const k = tag.trim().toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(canonicalTag(tag));
+    }
+    return out.slice(0, 10);
+  }, [expenses, tagCounts]);
+
+  async function saveBudget(tag: string, amount: number) {
+    const canon = canonicalTag(tag);
+    try {
+      const existing = budgets.find((b) => b.tag.trim().toLowerCase() === canon.trim().toLowerCase());
+      if (existing) await db.runAsync("UPDATE budgets SET amount = ? WHERE id = ?", amount, existing.id);
+      else await db.runAsync("INSERT INTO budgets (tag, amount) VALUES (?, ?)", canon, amount);
+      await refresh();
+    } catch {
+      Alert.alert("Erro", "Não foi possível salvar o orçamento.");
+    }
+  }
+
+  function confirmDeleteBudget(b: Budget) {
+    Alert.alert("Excluir orçamento?", `${b.tag} · ${money(b.amount)}`, [
+      { text: "Cancelar", style: "cancel" },
+      {
+        text: "Excluir",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            await db.runAsync("DELETE FROM budgets WHERE id = ?", b.id);
+            await refresh();
+          } catch {
+            Alert.alert("Erro", "Falha ao excluir.");
+          }
+        },
+      },
+    ]);
+  }
+
+  function recurringMenu(r: Recurring) {
+    const detail = `${r.kind === "entry" ? "Entrada" : "Despesa"} · todo dia ${r.day} · ${money(r.amount)}`;
+    Alert.alert(r.title, detail, [
+      {
+        text: r.active ? "Pausar" : "Retomar (a partir do próximo mês)",
+        onPress: async () => {
+          try {
+            if (r.active) await db.runAsync("UPDATE recurring SET active = 0 WHERE id = ?", r.id);
+            else await db.runAsync("UPDATE recurring SET active = 1, last_applied = ? WHERE id = ?", currentMonth, r.id);
+            await refresh();
+          } catch {
+            Alert.alert("Erro", "Não foi possível atualizar.");
+          }
+        },
+      },
+      {
+        text: "Excluir",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            await db.runAsync("DELETE FROM recurring WHERE id = ?", r.id);
+            await refresh();
+          } catch {
+            Alert.alert("Erro", "Falha ao excluir.");
+          }
+        },
+      },
+      { text: "Fechar", style: "cancel" },
+    ]);
+  }
+
+  function resetForm() {
+    setFTitle("");
+    setFAmount("");
+    setFTag("Geral");
+    setFParcels("1");
+  }
+
+  function startEdit({ table, id }: DeleteTarget) {
+    const fmt = (n: number) => n.toFixed(2).replace(".", ",");
+    if (table === "entries") {
+      const e = entries.find((x) => x.id === id);
+      if (!e) return;
+      setFKind("entry");
+      setFTitle(e.title);
+      setFAmount(fmt(e.amount));
+      setFTag(e.tag);
+      setFParcels("1");
+    } else if (table === "expenses") {
+      const e = expenses.find((x) => x.id === id);
+      if (!e) return;
+      setFKind("expense");
+      setFTitle(e.title);
+      setFAmount(fmt(e.amount));
+      setFTag(e.tag);
+      setFParcels(String(e.installments || 1));
+    } else {
+      const w = wallet.find((x) => x.id === id);
+      if (!w) return;
+      setFKind(w.kind === "add" ? "wallet_add" : "wallet_remove");
+      setFTitle(w.title);
+      setFAmount(fmt(w.amount));
+      setFTag("Geral");
+      setFParcels("1");
+    }
+    setEditing({ table, id, title: "" });
+    setTab("add");
+  }
+
+  function cancelEdit() {
+    resetForm();
+    setEditing(null);
+    setTab("invoice");
+  }
+
+  async function doExport() {
+    try {
+      const text = await exportBackup(db);
+      await Share.share({ title: "Backup WenLux Financial", message: text });
+    } catch {
+      Alert.alert("Erro", "Não foi possível gerar o backup.");
+    }
+  }
+
+  function doRestore(text: string) {
+    let backup;
+    try {
+      backup = parseBackup(text);
+    } catch (e) {
+      Alert.alert("Backup inválido", e instanceof Error ? e.message : "Texto não reconhecido.");
+      return;
+    }
+    Alert.alert(
+      "Restaurar backup?",
+      `Isso substitui TODOS os dados atuais por: ${summarizeBackup(backup)}.`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Restaurar",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              await restoreBackup(db, backup);
+              setEditing(null);
+              await refresh();
+              Alert.alert("Pronto", "Backup restaurado.");
+            } catch {
+              Alert.alert("Erro", "Falha ao restaurar. Seus dados atuais foram mantidos.");
+            }
+          },
+        },
+      ]
+    );
+  }
 
   async function save() {
     const value = parseMoney(fAmount);
@@ -234,13 +449,50 @@ function AppContent() {
       return;
     }
 
+    const repeatDay = Math.floor(Number(fRepeatDay));
+    const wantsRepeat =
+      !editing &&
+      fRepeat &&
+      (fKind === "entry" || (fKind === "expense" && Math.max(1, Math.floor(Number(fParcels) || 1)) === 1));
+    if (wantsRepeat && !(repeatDay >= 1 && repeatDay <= 28)) {
+      Alert.alert("Dia inválido", "Informe um dia do mês entre 1 e 28.");
+      return;
+    }
+
     try {
+      if (editing) {
+        const tag = canonicalTag(fTag);
+        if (editing.table === "entries") {
+          await db.runAsync("UPDATE entries SET title = ?, amount = ?, tag = ? WHERE id = ?", fTitle.trim(), value, tag, editing.id);
+        } else if (editing.table === "expenses") {
+          const parcels = Math.max(1, Math.floor(Number(fParcels) || 1));
+          await db.runAsync(
+            "UPDATE expenses SET title = ?, amount = ?, tag = ?, installments = ? WHERE id = ?",
+            fTitle.trim(), value, tag, parcels, editing.id
+          );
+        } else {
+          if (fKind === "wallet_remove") {
+            const old = wallet.find((w) => w.id === editing.id);
+            if (value > carteira + (old?.amount ?? 0)) {
+              Alert.alert("Carteira", "A carteira não pode ficar negativa.");
+              return;
+            }
+          }
+          await db.runAsync("UPDATE wallet SET title = ?, amount = ? WHERE id = ?", fTitle.trim(), value, editing.id);
+        }
+        resetForm();
+        setEditing(null);
+        await refresh();
+        setTab("invoice");
+        return;
+      }
+
       if (fKind === "entry") {
         await db.runAsync(
           "INSERT INTO entries (title, amount, tag, month_key, created_at) VALUES (?, ?, ?, ?, ?)",
           fTitle.trim(),
           value,
-          fTag.trim() || "Geral",
+          canonicalTag(fTag),
           currentMonth,
           new Date().toISOString()
         );
@@ -250,7 +502,7 @@ function AppContent() {
           "INSERT INTO expenses (title, amount, tag, installments, start_month, created_at) VALUES (?, ?, ?, ?, ?, ?)",
           fTitle.trim(),
           value,
-          fTag.trim() || "Geral",
+          canonicalTag(fTag),
           parcels,
           currentMonth,
           new Date().toISOString()
@@ -277,10 +529,25 @@ function AppContent() {
         );
       }
 
+      if (wantsRepeat) {
+        // Começa no mês seguinte: o lançamento acima já cobre o mês atual (sem duplicar).
+        await db.runAsync(
+          "INSERT INTO recurring (kind, title, amount, tag, day, active, last_applied, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+          fKind,
+          fTitle.trim(),
+          value,
+          canonicalTag(fTag),
+          repeatDay,
+          currentMonth,
+          new Date().toISOString()
+        );
+      }
+
       setFTitle("");
       setFAmount("");
       setFTag("Geral");
       setFParcels("1");
+      setFRepeat(false);
       await refresh();
       setTab(fKind === "expense" ? "invoice" : "home");
     } catch {
@@ -288,7 +555,7 @@ function AppContent() {
     }
   }
 
-  function confirmDelete(title: string, action: () => Promise<void>) {
+  function confirmDelete({ table, id, title }: DeleteTarget) {
     Alert.alert("Excluir?", title, [
       { text: "Cancelar", style: "cancel" },
       {
@@ -296,7 +563,13 @@ function AppContent() {
         style: "destructive",
         onPress: async () => {
           try {
-            await action();
+            if (table === "entries") await db.runAsync("DELETE FROM entries WHERE id = ?", id);
+            else if (table === "wallet") await db.runAsync("DELETE FROM wallet WHERE id = ?", id);
+            else await db.runAsync("DELETE FROM expenses WHERE id = ?", id);
+            if (editing && editing.table === table && editing.id === id) {
+              resetForm();
+              setEditing(null);
+            }
             await refresh();
           } catch {
             Alert.alert("Erro", "Falha ao excluir.");
@@ -306,756 +579,111 @@ function AppContent() {
     ]);
   }
 
-  const s = makeStyles(t);
+  function onQuick(a: QuickAction) {
+    if (a === "entry" || a === "expense") {
+      setFKind(a);
+      setTab("add");
+    } else {
+      setTab(a);
+    }
+  }
+
+  if (lockState === "loading") return <View style={{ flex: 1, backgroundColor: t.header }} />;
+  if (lockState === "locked") return <LockScreen onUnlock={unlock} />;
 
   return (
-    <SafeAreaView style={s.safe}>
-      <StatusBar barStyle="light-content" backgroundColor={t.header} translucent={false} />
-      <View style={s.header}>
-        <View>
-          <Text style={s.brand}>
-            WENDER <Text style={{ color: "#41D6A0" }}>BANK</Text>
-          </Text>
-          <Text style={s.headerSub}>{monthLabel(currentMonth)}</Text>
-        </View>
-        <View style={s.avatar}>
-          <Text style={s.avatarText}>W</Text>
-        </View>
-      </View>
-
-      <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
-        {tab === "home" && (
-          <>
-            <View style={s.balanceCard}>
-              <Text style={s.mutedLight}>SALDO ATUAL</Text>
-              <Text style={[s.balance, saldoAtual < 0 && { color: "#F07878" }]}>
-                {money(saldoAtual)}
-              </Text>
-              <Text style={s.formula}>carteira − despesas em aberto</Text>
-              <View style={s.balanceDivider} />
-              <View style={s.balanceRow}>
-                <View>
-                  <Text style={s.mutedLight}>CARTEIRA</Text>
-                  <Text style={s.balanceSmall}>{money(carteira)}</Text>
-                </View>
-                <View>
-                  <Text style={s.mutedLight}>DESPESAS ABERTAS</Text>
-                  <Text style={[s.balanceSmall, { color: "#F07878" }]}>
-                    {money(despesasAbertas)}
-                  </Text>
-                </View>
-              </View>
-            </View>
-
-            <View style={s.statRow}>
-              <View style={s.statCard}>
-                <Text style={s.statLabel}>Entradas do mês</Text>
-                <Text style={s.income}>{money(entradasMes)}</Text>
-              </View>
-              <View style={s.statCard}>
-                <Text style={s.statLabel}>Despesas do mês</Text>
-                <Text style={s.expense}>{money(despesasMes)}</Text>
-              </View>
-            </View>
-
-            <Text style={s.section}>Atalhos</Text>
-            <View style={s.quickRow}>
-              <Quick label="Entrada" onPress={() => { setFKind("entry"); setTab("add"); }} t={t} />
-              <Quick label="Despesa" onPress={() => { setFKind("expense"); setTab("add"); }} t={t} />
-              <Quick label="Fatura" onPress={() => setTab("invoice")} t={t} />
-              <Quick label="Análise" onPress={() => setTab("analysis")} t={t} />
-            </View>
-          </>
-        )}
-
-        {tab === "invoice" && (
-          <>
-            <Text style={s.section}>Fatura · {monthLabel(currentMonth)}</Text>
-            <View style={s.statCard}>
-              <View style={s.rowBetween}>
-                <Text style={s.muted}>Saldo atual</Text>
-                <Text style={{ color: saldoAtual < 0 ? t.danger : t.accent, fontWeight: "800" }}>
-                  {money(saldoAtual)}
-                </Text>
-              </View>
-            </View>
-
-            <Text style={s.section}>Entradas</Text>
-            {entries.filter((e) => e.month_key === currentMonth).length === 0 &&
-            wallet.filter((w) => w.month_key === currentMonth && w.kind === "add").length === 0 ? (
-              <Empty text="Nenhuma entrada neste mês." t={t} />
-            ) : (
-              <>
-                {entries
-                  .filter((e) => e.month_key === currentMonth)
-                  .map((e) => (
-                    <Row
-                      key={"e-" + e.id}
-                      title={e.title}
-                      meta={e.tag}
-                      value={money(e.amount)}
-                      positive
-                      t={t}
-                      onDelete={() =>
-                        confirmDelete(e.title, async () => {
-                          await db.runAsync("DELETE FROM entries WHERE id = ?", e.id);
-                        })
-                      }
-                    />
-                  ))}
-                {wallet
-                  .filter((w) => w.month_key === currentMonth && w.kind === "add")
-                  .map((w) => (
-                    <Row
-                      key={"w-" + w.id}
-                      title={w.title}
-                      meta="Carteira +"
-                      value={money(w.amount)}
-                      positive
-                      t={t}
-                      onDelete={() =>
-                        confirmDelete(w.title, async () => {
-                          await db.runAsync("DELETE FROM wallet WHERE id = ?", w.id);
-                        })
-                      }
-                    />
-                  ))}
-              </>
-            )}
-
-            <Text style={s.section}>Despesas</Text>
-            {expenses.filter((e) => expenseInMonth(e, currentMonth) > 0).length === 0 ? (
-              <Empty text="Nenhuma despesa neste mês." t={t} />
-            ) : (
-              expenses
-                .filter((e) => expenseInMonth(e, currentMonth) > 0)
-                .map((e) => {
-                  const v = expenseInMonth(e, currentMonth);
-                  const parcels = Math.max(1, e.installments || 1);
-                  const idx = monthsBetween(e.start_month, currentMonth) + 1;
-                  return (
-                    <Row
-                      key={"x-" + e.id}
-                      title={e.title}
-                      meta={
-                        parcels > 1
-                          ? e.tag + " · " + idx + "/" + parcels + "x de " + money(e.amount / parcels)
-                          : e.tag
-                      }
-                      value={money(v)}
-                      positive={false}
-                      t={t}
-                      onDelete={() =>
-                        confirmDelete(e.title, async () => {
-                          await db.runAsync("DELETE FROM expenses WHERE id = ?", e.id);
-                        })
-                      }
-                    />
-                  );
-                })
-            )}
-
-            {wallet.filter((w) => w.month_key === currentMonth && w.kind === "remove").length > 0 && (
-              <>
-                <Text style={s.section}>Saídas da carteira</Text>
-                {wallet
-                  .filter((w) => w.month_key === currentMonth && w.kind === "remove")
-                  .map((w) => (
-                    <Row
-                      key={"wr-" + w.id}
-                      title={w.title}
-                      meta="Carteira −"
-                      value={money(w.amount)}
-                      positive={false}
-                      t={t}
-                      onDelete={() =>
-                        confirmDelete(w.title, async () => {
-                          await db.runAsync("DELETE FROM wallet WHERE id = ?", w.id);
-                        })
-                      }
-                    />
-                  ))}
-              </>
-            )}
-          </>
-        )}
-
-        {tab === "add" && (
-          <>
-            <Text style={s.section}>Novo lançamento</Text>
-            <View style={s.formCard}>
-              <View style={s.segment}>
-                {([
-                  ["entry", "Entrada"],
-                  ["expense", "Despesa"],
-                  ["wallet_add", "Carteira +"],
-                  ["wallet_remove", "Carteira −"],
-                ] as const).map(([k, label]) => (
-                  <Pressable
-                    key={k}
-                    onPress={() => setFKind(k)}
-                    style={[s.segmentBtn, fKind === k && s.segmentActive]}
-                  >
-                    <Text style={[s.segmentText, fKind === k && s.segmentTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-
-              <Field label="Nome" value={fTitle} onChange={setFTitle} placeholder="Ex.: Salário" t={t} />
-              <Field
-                label="Valor (R$)"
-                value={fAmount}
-                onChange={setFAmount}
-                placeholder="0,00"
-                keyboard="decimal-pad"
-                t={t}
-              />
-              {(fKind === "entry" || fKind === "expense") && (
-                <Field
-                  label="Tag"
-                  value={fTag}
-                  onChange={setFTag}
-                  placeholder="Ex.: Moradia"
-                  t={t}
-                />
-              )}
-              {fKind === "expense" && (
-                <Field
-                  label="Parcelas"
-                  value={fParcels}
-                  onChange={setFParcels}
-                  placeholder="1"
-                  keyboard="number-pad"
-                  t={t}
-                />
-              )}
-              <Pressable style={s.primaryBtn} onPress={save}>
-                <Text style={s.primaryBtnText}>Salvar</Text>
-              </Pressable>
-            </View>
-          </>
-        )}
-
-        {tab === "analysis" && (
-          <>
-            <Text style={s.section}>Análise · {monthLabel(currentMonth)}</Text>
-
-            {/* Colunas Entradas x Despesas */}
-            <View style={s.statCard}>
-              <Text style={[s.statLabel, { marginBottom: 16 }]}>Entradas x Despesas</Text>
-              <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-around", height: 160, marginBottom: 8 }}>
-                {(() => {
-                  const maxV = Math.max(1, entradasMes, despesasMes);
-                  const hIn = Math.max(8, (entradasMes / maxV) * 140);
-                  const hOut = Math.max(8, (despesasMes / maxV) * 140);
-                  return (
-                    <>
-                      <View style={{ alignItems: "center", flex: 1 }}>
-                        <Text style={{ color: t.accent, fontSize: 11, fontWeight: "700", marginBottom: 6 }}>
-                          {money(entradasMes)}
-                        </Text>
-                        <View style={{ width: 48, height: hIn, backgroundColor: t.accent, borderTopLeftRadius: 8, borderTopRightRadius: 8 }} />
-                        <Text style={{ color: t.muted, fontSize: 11, marginTop: 8, fontWeight: "700" }}>Entradas</Text>
-                      </View>
-                      <View style={{ alignItems: "center", flex: 1 }}>
-                        <Text style={{ color: t.danger, fontSize: 11, fontWeight: "700", marginBottom: 6 }}>
-                          {money(despesasMes)}
-                        </Text>
-                        <View style={{ width: 48, height: hOut, backgroundColor: t.danger, borderTopLeftRadius: 8, borderTopRightRadius: 8 }} />
-                        <Text style={{ color: t.muted, fontSize: 11, marginTop: 8, fontWeight: "700" }}>Despesas</Text>
-                      </View>
-                    </>
-                  );
-                })()}
-              </View>
-              <View style={s.divider} />
-              <View style={s.rowBetween}>
-                <Text style={s.muted}>Resultado do mês</Text>
-                <Text
-                  style={{
-                    fontWeight: "800",
-                    color: entradasMes - despesasMes >= 0 ? t.accent : t.danger,
-                  }}
-                >
-                  {money(entradasMes - despesasMes)}
-                </Text>
-              </View>
-            </View>
-
-            {/* Linha de despesas por categoria */}
-            <Text style={s.section}>Despesas por categoria (linha)</Text>
-            {tagMap.filter(([, v]) => v.out > 0).length === 0 ? (
-              <Empty text="Sem despesas este mês." t={t} />
-            ) : (
-              <View style={s.statCard}>
-                <LineChart
-                  items={tagMap.filter(([, v]) => v.out > 0).map(([tag, v]) => ({ label: tag, value: v.out }))}
-                  color={t.danger}
-                  t={t}
-                />
-              </View>
-            )}
-
-            {/* Pizzas */}
-            <Text style={s.section}>Divisão por categorias</Text>
-            <View style={s.statCard}>
-              <Text style={[s.statLabel, { marginBottom: 10 }]}>Entradas</Text>
-              {tagMap.filter(([, v]) => v.in > 0).length === 0 ? (
-                <Text style={{ color: t.muted, marginBottom: 8 }}>Sem entradas neste mês.</Text>
-              ) : (
-                <PieChart
-                  items={tagMap.filter(([, v]) => v.in > 0).map(([tag, v]) => ({ label: tag, value: v.in }))}
-                  t={t}
-                />
-              )}
-            </View>
-            <View style={s.statCard}>
-              <Text style={[s.statLabel, { marginBottom: 10 }]}>Despesas</Text>
-              {tagMap.filter(([, v]) => v.out > 0).length === 0 ? (
-                <Text style={{ color: t.muted, marginBottom: 8 }}>Sem despesas neste mês.</Text>
-              ) : (
-                <PieChart
-                  items={tagMap.filter(([, v]) => v.out > 0).map(([tag, v]) => ({ label: tag, value: v.out }))}
-                  t={t}
-                />
-              )}
-            </View>
-          </>
-        )}
-      </ScrollView>
-
-      <View style={s.tabBar}>
-        <TabBtn label="Início" active={tab === "home"} onPress={() => setTab("home")} t={t} />
-        <TabBtn label="Fatura" active={tab === "invoice"} onPress={() => setTab("invoice")} t={t} />
-        <TabBtn label="Lançar" active={tab === "add"} onPress={() => setTab("add")} t={t} />
-        <TabBtn label="Análise" active={tab === "analysis"} onPress={() => setTab("analysis")} t={t} />
-      </View>
-      <Text style={s.signature}>@WenderG</Text>
-    </SafeAreaView>
+    <Shell t={t} tab={tab} onTab={setTab} monthText={shortMonthYear(currentMonth)}>
+      {tab === "home" && (
+        <HomeScreen
+          t={t}
+          saldoAtual={saldoAtual}
+          carteira={carteira}
+          despesasAbertas={despesasAbertas}
+          entradasMes={entradasMes}
+          despesasMes={despesasMes}
+          deltaEntradas={deltaEntradas}
+          deltaDespesas={deltaDespesas}
+          prevLabel={shortMonth(prevKey)}
+          nextInvoice={nextInvoice}
+          hidden={hidden}
+          onToggleHidden={() => setHidden((h) => !h)}
+          onQuick={onQuick}
+          onExport={doExport}
+          onRestore={doRestore}
+          lockEnabled={lockEnabled}
+          onToggleLock={toggleLock}
+        />
+      )}
+      {tab === "invoice" && (
+        <InvoiceScreen
+          t={t}
+          currentMonth={currentMonth}
+          saldoAtual={saldoAtual}
+          entradasMes={entradasMes}
+          despesasMes={despesasMes}
+          entries={entries}
+          wallet={wallet}
+          monthExpenses={monthExpenses}
+          closedInvoices={closedInvoices}
+          projection={projection.months}
+          viewDoc={viewDoc}
+          onOpenDoc={setViewDoc}
+          onCloseDoc={() => setViewDoc(null)}
+          onDelete={confirmDelete}
+          onEdit={startEdit}
+          recurring={recurring}
+          onRecurringMenu={recurringMenu}
+        />
+      )}
+      {tab === "add" && (
+        <AddScreen
+          t={t}
+          kind={fKind}
+          onKind={setFKind}
+          title={fTitle}
+          onTitle={setFTitle}
+          amount={fAmount}
+          onAmount={setFAmount}
+          tag={fTag}
+          onTag={setFTag}
+          parcels={fParcels}
+          onParcels={setFParcels}
+          onSave={save}
+          editing={editing !== null}
+          onCancelEdit={cancelEdit}
+          tagSuggestions={tagSuggestions}
+          repeat={fRepeat}
+          onRepeat={() => setFRepeat((v) => !v)}
+          repeatDay={fRepeatDay}
+          onRepeatDay={setFRepeatDay}
+        />
+      )}
+      {tab === "analysis" && (
+        <AnalysisScreen
+          t={t}
+          currentMonth={currentMonth}
+          history={history}
+          projection={projection}
+          entradasMes={entradasMes}
+          despesasMes={despesasMes}
+          tagMap={tagMap}
+          budgets={budgets}
+          spentByTag={spentByTag}
+          tagOptions={expenseTagOptions}
+          onSaveBudget={saveBudget}
+          onDeleteBudget={confirmDeleteBudget}
+        />
+      )}
+    </Shell>
   );
-}
-
-function Quick({
-  label,
-  onPress,
-  t,
-}: {
-  label: string;
-  onPress: () => void;
-  t: ReturnType<typeof useTheme>;
-}) {
-  return (
-    <Pressable
-      onPress={onPress}
-      style={{
-        flex: 1,
-        backgroundColor: t.card,
-        borderRadius: 14,
-        paddingVertical: 14,
-        alignItems: "center",
-        borderWidth: 1,
-        borderColor: t.border,
-      }}
-    >
-      <Text style={{ color: t.text, fontWeight: "700", fontSize: 12 }}>{label}</Text>
-    </Pressable>
-  );
-}
-
-function Empty({ text, t }: { text: string; t: ReturnType<typeof useTheme> }) {
-  return (
-    <View
-      style={{
-        backgroundColor: t.card,
-        padding: 18,
-        borderRadius: 14,
-        borderWidth: 1,
-        borderColor: t.border,
-        marginBottom: 10,
-      }}
-    >
-      <Text style={{ color: t.muted, textAlign: "center", fontSize: 13 }}>{text}</Text>
-    </View>
-  );
-}
-
-function Field({
-  label,
-  value,
-  onChange,
-  placeholder,
-  keyboard,
-  t,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  placeholder: string;
-  keyboard?: any;
-  t: ReturnType<typeof useTheme>;
-}) {
-  return (
-    <View style={{ marginBottom: 12 }}>
-      <Text style={{ color: t.muted, fontSize: 12, fontWeight: "700", marginBottom: 6 }}>
-        {label}
-      </Text>
-      <TextInput
-        value={value}
-        onChangeText={onChange}
-        placeholder={placeholder}
-        placeholderTextColor={t.muted}
-        keyboardType={keyboard || "default"}
-        style={{
-          backgroundColor: t.inputBg,
-          borderWidth: 1,
-          borderColor: t.border,
-          borderRadius: 11,
-          paddingHorizontal: 13,
-          paddingVertical: 12,
-          color: t.text,
-          fontSize: 14,
-        }}
-      />
-    </View>
-  );
-}
-
-function Row({
-  title,
-  meta,
-  value,
-  positive,
-  onDelete,
-  t,
-}: {
-  title: string;
-  meta: string;
-  value: string;
-  positive: boolean;
-  onDelete: () => void;
-  t: ReturnType<typeof useTheme>;
-}) {
-  return (
-    <Pressable
-      onLongPress={onDelete}
-      style={{
-        backgroundColor: t.card,
-        borderRadius: 14,
-        padding: 14,
-        marginBottom: 8,
-        borderWidth: 1,
-        borderColor: t.border,
-        flexDirection: "row",
-        alignItems: "center",
-      }}
-    >
-      <View style={{ flex: 1 }}>
-        <Text style={{ color: t.text, fontWeight: "700", fontSize: 14 }}>{title}</Text>
-        <Text style={{ color: t.muted, fontSize: 11, marginTop: 3 }}>{meta} · segure para excluir</Text>
-      </View>
-      <Text style={{ color: positive ? t.accent : t.danger, fontWeight: "800", fontSize: 13 }}>
-        {positive ? "+" : "−"} {value}
-      </Text>
-    </Pressable>
-  );
-}
-
-function TabBtn({
-  label,
-  active,
-  onPress,
-  t,
-}: {
-  label: string;
-  active: boolean;
-  onPress: () => void;
-  t: ReturnType<typeof useTheme>;
-}) {
-  return (
-    <Pressable onPress={onPress} style={{ alignItems: "center", minWidth: 70 }}>
-      <Text style={{ color: active ? t.accent : t.muted, fontWeight: "800", fontSize: 13 }}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
-
-
-const PIE_COLORS = ["#16A875", "#E16F6F", "#D29A42", "#5B8DEF", "#A78BFA", "#F472B6", "#38BDF8", "#FBBF24"];
-
-/** Divisão por categorias — visual tipo pizza (sem lib externa) */
-function PieChart({
-  items,
-  t,
-}: {
-  items: { label: string; value: number }[];
-  t: ReturnType<typeof useTheme>;
-}) {
-  const total = items.reduce((s, i) => s + i.value, 0) || 1;
-  const sorted = [...items].sort((a, b) => b.value - a.value);
-  const slices = sorted.map((item, idx) => ({
-    ...item,
-    color: PIE_COLORS[idx % PIE_COLORS.length],
-    pct: (item.value / total) * 100,
-  }));
-
-  return (
-    <View>
-      <View
-        style={{
-          height: 18,
-          borderRadius: 9,
-          overflow: "hidden",
-          flexDirection: "row",
-          backgroundColor: t.inputBg,
-          marginBottom: 14,
-        }}
-      >
-        {slices.map((sl) => (
-          <View
-            key={sl.label}
-            style={{
-              width: (Math.max(2, sl.pct) + "%") as any,
-              backgroundColor: sl.color,
-              height: "100%" as any,
-            }}
-          />
-        ))}
-      </View>
-
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 12, justifyContent: "center" }}>
-        {slices.map((sl) => (
-          <View
-            key={sl.label + "-chip"}
-            style={{
-              width: 72,
-              height: 72,
-              borderRadius: 36,
-              backgroundColor: sl.color,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Text style={{ color: "#fff", fontWeight: "900", fontSize: 14 }}>{sl.pct.toFixed(0)}%</Text>
-          </View>
-        ))}
-      </View>
-
-      {slices.map((sl) => (
-        <View
-          key={sl.label}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            marginBottom: 8,
-            justifyContent: "space-between",
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", flex: 1 }}>
-            <View
-              style={{
-                width: 10,
-                height: 10,
-                borderRadius: 3,
-                backgroundColor: sl.color,
-                marginRight: 8,
-              }}
-            />
-            <Text style={{ color: t.text, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
-              {sl.label}
-            </Text>
-          </View>
-          <Text style={{ color: t.muted, fontSize: 12, fontWeight: "700" }}>
-            {sl.pct.toFixed(0)}% · {money(sl.value)}
-          </Text>
-        </View>
-      ))}
-    </View>
-  );
-}
-
-/** Linha simplificada por categoria */
-function LineChart({
-  items,
-  color,
-  t,
-}: {
-  items: { label: string; value: number }[];
-  color: string;
-  t: ReturnType<typeof useTheme>;
-}) {
-  const maxV = Math.max(1, ...items.map((i) => i.value));
-  const h = 120;
-
-  return (
-    <View>
-      <View style={{ height: h, flexDirection: "row", alignItems: "flex-end", gap: 6, paddingHorizontal: 4 }}>
-        {items.map((item) => {
-          const barH = Math.max(6, (item.value / maxV) * (h - 24));
-          return (
-            <View key={item.label} style={{ flex: 1, alignItems: "center" }}>
-              <Text style={{ color: t.muted, fontSize: 9, marginBottom: 4 }} numberOfLines={1}>
-                {money(item.value)}
-              </Text>
-              <View
-                style={{
-                  width: 10,
-                  height: barH,
-                  borderRadius: 5,
-                  backgroundColor: color,
-                }}
-              />
-            </View>
-          );
-        })}
-      </View>
-      <View style={{ flexDirection: "row", marginTop: 8, gap: 4 }}>
-        {items.map((item) => (
-          <Text
-            key={item.label}
-            style={{ flex: 1, textAlign: "center", color: t.muted, fontSize: 9 }}
-            numberOfLines={1}
-          >
-            {item.label}
-          </Text>
-        ))}
-      </View>
-    </View>
-  );
-}
-
-function makeStyles(t: ReturnType<typeof useTheme>) {
-  return StyleSheet.create({
-    safe: { flex: 1, backgroundColor: t.bg },
-    header: {
-      backgroundColor: t.header,
-      paddingHorizontal: 22,
-      paddingTop: Platform.OS === "android" ? (StatusBar.currentHeight || 28) + 12 : 16,
-      paddingBottom: 20,
-      flexDirection: "row",
-      justifyContent: "space-between",
-      alignItems: "center",
-    },
-    brand: { color: "#FFF", fontSize: 19, fontWeight: "900", letterSpacing: 1.2 },
-    headerSub: { color: "#AAB8C8", fontSize: 12, marginTop: 4 },
-    avatar: {
-      width: 40,
-      height: 40,
-      borderRadius: 14,
-      backgroundColor: "#24384E",
-      alignItems: "center",
-      justifyContent: "center",
-      borderWidth: 1,
-      borderColor: "#3B536B",
-    },
-    avatarText: { color: "#41D6A0", fontSize: 17, fontWeight: "800" },
-    content: { padding: 16, paddingBottom: 90 },
-    balanceCard: {
-      backgroundColor: "#142A40",
-      borderRadius: 22,
-      padding: 22,
-      marginBottom: 14,
-    },
-    mutedLight: { color: "#AABCCD", fontSize: 11, letterSpacing: 1, fontWeight: "700" },
-    balance: { color: "#FFF", fontSize: 32, fontWeight: "800", marginTop: 8 },
-    formula: { color: "#7F93A8", fontSize: 11, marginTop: 4 },
-    balanceDivider: { height: 1, backgroundColor: "#35516A", marginVertical: 16 },
-    balanceRow: { flexDirection: "row", justifyContent: "space-between" },
-    balanceSmall: { color: "#FFF", fontSize: 16, fontWeight: "700", marginTop: 5 },
-    statRow: { flexDirection: "row", gap: 10, marginBottom: 14 },
-    statCard: {
-      flex: 1,
-      backgroundColor: t.card,
-      padding: 14,
-      borderRadius: 16,
-      borderWidth: 1,
-      borderColor: t.border,
-      marginBottom: 10,
-    },
-    statLabel: { color: t.muted, fontSize: 12, marginBottom: 6 },
-    income: { color: t.accent, fontWeight: "800", fontSize: 15 },
-    expense: { color: t.danger, fontWeight: "800", fontSize: 15 },
-    section: {
-      color: t.text,
-      fontSize: 17,
-      fontWeight: "800",
-      marginTop: 8,
-      marginBottom: 12,
-    },
-    quickRow: { flexDirection: "row", gap: 8, marginBottom: 10 },
-    formCard: {
-      backgroundColor: t.card,
-      padding: 16,
-      borderRadius: 18,
-      borderWidth: 1,
-      borderColor: t.border,
-    },
-    segment: {
-      flexDirection: "row",
-      flexWrap: "wrap",
-      backgroundColor: t.inputBg,
-      padding: 4,
-      borderRadius: 12,
-      marginBottom: 14,
-      gap: 4,
-    },
-    segmentBtn: {
-      paddingVertical: 10,
-      paddingHorizontal: 10,
-      borderRadius: 9,
-      minWidth: "47%",
-      alignItems: "center",
-    },
-    segmentActive: { backgroundColor: "#142A40" },
-    segmentText: { color: t.muted, fontWeight: "700", fontSize: 12 },
-    segmentTextActive: { color: "#FFF" },
-    primaryBtn: {
-      backgroundColor: t.accent,
-      padding: 14,
-      alignItems: "center",
-      borderRadius: 12,
-      marginTop: 4,
-    },
-    primaryBtnText: { color: "#FFF", fontWeight: "800", fontSize: 14 },
-    rowBetween: {
-      flexDirection: "row",
-      justifyContent: "space-between",
-      alignItems: "center",
-    },
-    barTrack: {
-      height: 10,
-      backgroundColor: t.inputBg,
-      borderRadius: 8,
-      overflow: "hidden",
-      marginTop: 6,
-    },
-    barFill: { height: 10, borderRadius: 8 },
-    divider: { height: 1, backgroundColor: t.border, marginVertical: 12 },
-    muted: { color: t.muted, fontSize: 12 },
-    tabBar: {
-      flexDirection: "row",
-      backgroundColor: t.tabBg,
-      borderTopWidth: 1,
-      borderColor: t.border,
-      paddingTop: 12,
-      // Espaço grande para não ficar sob os botões do sistema (Samsung etc.)
-      paddingBottom: Platform.OS === "android" ? 48 : 24,
-      justifyContent: "space-around",
-      minHeight: Platform.OS === "android" ? 72 : 56,
-    },
-    signature: {
-      display: "none",
-    },
-  });
 }
 
 export default function App() {
   return (
-    <SQLiteProvider databaseName="wenderbank_v2.db" onInit={initialize}>
-      <AppContent />
-    </SQLiteProvider>
+    <SafeAreaProvider>
+      <SQLiteProvider databaseName="wenderbank_v2.db" onInit={initialize}>
+        <AppContent />
+      </SQLiteProvider>
+    </SafeAreaProvider>
   );
 }

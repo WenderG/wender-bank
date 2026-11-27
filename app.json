@@ -1,28 +1,30 @@
 {
   "expo": {
-    "name": "Wender Bank",
-    "slug": "wender-bank",
-    "version": "2.1.0",
+    "name": "WenLux Financial",
+    "slug": "wenlux-financial",
+    "version": "2.4.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "splash": {
-      "backgroundColor": "#101C2C"
+      "backgroundColor": "#0A1628"
     },
     "android": {
-      "package": "com.wenderg.wenderbank",
+      "package": "com.wenderg.wenluxfinancial",
       "adaptiveIcon": {
-        "backgroundColor": "#101C2C"
+        "backgroundColor": "#0A1628",
+        "foregroundImage": "./assets/adaptive-icon.png"
       }
     },
     "ios": {
-      "bundleIdentifier": "com.wenderg.wenderbank",
+      "bundleIdentifier": "com.wenderg.wenluxfinancial",
       "supportsTablet": false
     },
     "extra": {
       "eas": {
-        "projectId": "f36b998b-7503-4985-8875-c252609d50c1"
+        "projectId": "83e1f536-28a1-4442-a59c-9a62f7505cc8"
       }
-    }
+    },
+    "owner": "wenderio"
   }
 }
